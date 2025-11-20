@@ -4,7 +4,9 @@ import * as JSZip from 'jszip';
 
 export class OBJZipExporter {
     constructor() {
-        this.zip = new JSZip();
+        const ZipCtor = (JSZip && JSZip.default) ? JSZip.default : (typeof window !== 'undefined' ? window.JSZip : null);
+        if (!ZipCtor) throw new Error('JSZip 未正确加载');
+        this.zip = new ZipCtor();
         this.objExporter = new OBJExporter();
         this.textureUtils = new TextureUtils();
     }
