@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { OBJZipExporter } from './OBJZipExporter.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 
 // Scene setup
 const scene = new THREE.Scene();
@@ -41,7 +43,9 @@ ctx.fillText('TEST', 60, 140);
 const texture = new THREE.CanvasTexture(canvas);
 texture.colorSpace = THREE.SRGBColorSpace;
 
-// Create objects
+const modelGroup = new THREE.Group();
+scene.add(modelGroup);
+
 const geometry = new THREE.BoxGeometry(1, 1, 1);
 const material = new THREE.MeshStandardMaterial({
     map: texture,
@@ -50,7 +54,7 @@ const material = new THREE.MeshStandardMaterial({
     metalness: 0.1
 });
 const cube = new THREE.Mesh(geometry, material);
-scene.add(cube);
+modelGroup.add(cube);
 
 const sphereGeo = new THREE.SphereGeometry(0.7, 32, 32);
 const sphereMat = new THREE.MeshStandardMaterial({
@@ -60,7 +64,7 @@ const sphereMat = new THREE.MeshStandardMaterial({
 });
 const sphere = new THREE.Mesh(sphereGeo, sphereMat);
 sphere.position.x = 2;
-scene.add(sphere);
+modelGroup.add(sphere);
 
 // Animation loop
 function animate() {
@@ -73,7 +77,7 @@ animate();
 // Export logic
 document.getElementById('exportBtn').addEventListener('click', async () => {
     const exporter = new OBJZipExporter();
-    await exporter.export(scene, 'test-export');
+    await exporter.export(scene, 'export');
 });
 
 // Handle resize
@@ -82,3 +86,75 @@ window.addEventListener('resize', () => {
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
 });
+
+const glbFileInput = document.getElementById('glbFileInput');
+const importBtn = document.getElementById('importBtn');
+
+importBtn.addEventListener('click', () => {
+    glbFileInput.click();
+});
+
+glbFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    await loadGLBFile(file);
+    glbFileInput.value = '';
+});
+
+function disposeObject3D(obj) {
+    obj.traverse((child) => {
+        if (child.isMesh) {
+            if (child.geometry) child.geometry.dispose();
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            mats.forEach((m) => {
+                if (!m) return;
+                Object.keys(m).forEach((k) => {
+                    const v = m[k];
+                    if (v && v.isTexture) v.dispose();
+                });
+            });
+        }
+    });
+}
+
+function clearModelGroup() {
+    while (modelGroup.children.length) {
+        const c = modelGroup.children.pop();
+        modelGroup.remove(c);
+        disposeObject3D(c);
+    }
+}
+
+function frameObject(obj) {
+    const box = new THREE.Box3().setFromObject(obj);
+    if (!box.isEmpty()) {
+        const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
+        box.getSize(size);
+        box.getCenter(center);
+        obj.position.sub(center);
+        const maxDim = Math.max(size.x, size.y, size.z);
+        const distance = maxDim / (2 * Math.tan((camera.fov * Math.PI) / 360));
+        const dir = new THREE.Vector3().copy(camera.position).normalize();
+        camera.position.copy(center.clone().add(dir.multiplyScalar(distance + 2)));
+        camera.lookAt(0, 0, 0);
+        controls.target.set(0, 0, 0);
+        controls.update();
+    }
+}
+
+async function loadGLBFile(file) {
+    const buffer = await file.arrayBuffer();
+    const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    return new Promise((resolve, reject) => {
+        loader.parse(buffer, '', (gltf) => {
+            clearModelGroup();
+            modelGroup.add(gltf.scene);
+            frameObject(modelGroup);
+            resolve();
+        }, (error) => {
+            reject(error);
+        });
+    });
+}
