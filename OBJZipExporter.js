@@ -12,71 +12,64 @@ export class OBJZipExporter {
     }
 
     /**
-     * 导出 OBJ + MTL + Textures 的 Zip 包
+     * 导出 OBJ + MTL 的 Zip 包（支持纹理，使用 data URL）
+     * 需求：ZIP 顶层仅包含 `model.obj` 与 `materials.mtl` 两个文件
      * @param {THREE.Object3D} scene - 要导出的场景
-     * @param {string} fileName - 文件名（不带后缀）
+     * @param {string} fileName - 压缩包文件名（不影响内部文件命名）
      */
     async export(scene, fileName) {
         console.log('开始导出 OBJ Zip 包...');
 
         const materials = new Map();
         const textures = new Map();
-
-        // 1. 收集场景中的材质和纹理
+        const texturePromises = [];
         scene.traverse((child) => {
             if (child.isMesh && child.material) {
                 const mats = Array.isArray(child.material) ? child.material : [child.material];
                 mats.forEach(mat => {
                     materials.set(mat.uuid, mat);
-                    // 收集贴图 (diffuse map)
                     if (mat.map && mat.map.image) {
-                        textures.set(mat.map.uuid, {
-                            map: mat.map,
-                            name: `tex_${mat.map.uuid.slice(0, 8)}.png` // 生成唯一文件名
+                        const name = `tex_${mat.map.uuid.slice(0, 8)}.png`;
+                        const p = this.textureUtils.textureToBlob(mat.map).then(blob => {
+                            if (blob) {
+                                textures.set(mat.map.uuid, { name, blob });
+                            }
                         });
+                        texturePromises.push(p);
                     }
                 });
             }
         });
 
-        // 2. 生成 OBJ 内容
-        const objContent = this.objExporter.parse(scene);
-
-        // 3. 注入 mtllib 声明到 OBJ 头部
-        // 关键：告诉 obj 文件去找哪个 mtl 文件
-        const mtlFileName = `${fileName}.mtl`;
-        const outputObj = `mtllib ${mtlFileName}\n` + objContent;
-
-        // 4. 生成 MTL 内容
-        const mtlContent = this.generateMTL(materials, textures);
-
-        // 5. 处理纹理图片 (转为 Blob)
-        const textureFolder = this.zip.folder("textures");
-        const texturePromises = [];
-
-        textures.forEach((texData) => {
-            const promise = this.textureUtils.textureToBlob(texData.map)
-                .then(blob => {
-                    if (blob) {
-                        // 将图片放入 zip 的 textures 文件夹
-                        textureFolder.file(texData.name, blob);
-                    }
-                });
-            texturePromises.push(promise);
-        });
-
         await Promise.all(texturePromises);
 
-        // 6. 打包并下载
-        this.zip.file(`${fileName}.obj`, outputObj);
-        this.zip.file(mtlFileName, mtlContent);
+        // 生成 OBJ 文本内容
+        const objContent = this.objExporter.parse(scene);
 
-        const content = await this.zip.generateAsync({ type: "blob" });
-        saveBlob(content, `${fileName}.zip`);
+        // 固定的 MTL 文件名（满足用户要求）
+        const mtlFileName = 'materials.mtl';
+        // 在 OBJ 文件头部插入 mtllib 引用，指向固定的 materials.mtl
+        const outputObj = `mtllib ${mtlFileName}\n` + objContent;
+
+        const mtlContent = this.generateMTL(materials, textures);
+
+        // 写入 OBJ/MTL 文件到 ZIP 顶层
+        this.zip.file('model.obj', outputObj);
+        this.zip.file('materials.mtl', mtlContent);
+
+        // 写入纹理图片到 ZIP 顶层（文件名与 MTL 引用一致）
+        textures.forEach((tex) => {
+            if (tex && tex.blob) {
+                this.zip.file(tex.name, tex.blob);
+            }
+        });
+
+        // 生成并触发下载（压缩包文件名可由外部传入）
+        const content = await this.zip.generateAsync({ type: 'blob' });
+        saveBlob(content, `${fileName || 'export'}.zip`);
         console.log('导出完成');
     }
 
-    // --- 核心：生成 MTL 字符串 ---
     generateMTL(materials, textures) {
         let output = '# Created by Three.js OBJZipExporter\n';
 
@@ -102,14 +95,10 @@ export class OBJZipExporter {
                 output += 'd 1.000000\n';
             }
 
-            output += 'illum 2\n'; // 光照模型 2 (高光开启)
-
-            // 纹理映射
+            output += 'illum 2\n';
             if (mat.map && textures.has(mat.map.uuid)) {
-                const texName = textures.get(mat.map.uuid).name;
-                // map_Kd 是漫反射贴图的标准 MTL 关键字
-                // 这里的路径必须是相对路径，对应 ZIP 结构
-                output += `map_Kd textures/${texName}\n`;
+                const tex = textures.get(mat.map.uuid);
+                output += `map_Kd ${tex.name}\n`;
             }
         });
 
@@ -117,7 +106,6 @@ export class OBJZipExporter {
     }
 }
 
-// --- 辅助工具：纹理转 Blob ---
 class TextureUtils {
     constructor() {
         this.canvas = document.createElement('canvas');
@@ -126,27 +114,17 @@ class TextureUtils {
 
     async textureToBlob(texture) {
         if (!texture.image) return null;
-
-        // 处理 HTMLImageElement 或 ImageBitmap
         const image = texture.image;
         const width = image.width || image.videoWidth;
         const height = image.height || image.videoHeight;
-
         if (width === 0 || height === 0) return null;
-
         this.canvas.width = width;
         this.canvas.height = height;
-
-        // 绘制图片到 canvas
-        // 注意：需要处理 Y 轴翻转问题，WebGL 纹理通常是翻转的
-        // 但导出为普通图片时通常不需要翻转，视具体情况而定
         if (texture.flipY) {
             this.ctx.translate(0, height);
             this.ctx.scale(1, -1);
         }
-
         this.ctx.drawImage(image, 0, 0, width, height);
-
         return new Promise((resolve) => {
             this.canvas.toBlob((blob) => {
                 resolve(blob);
