@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OBJ+MTL+Texture Export Test</title>
+    <style>
+        body { margin: 0; overflow: hidden; }
+        #exportBtn {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            padding: 10px 20px;
+            font-size: 16px;
+            cursor: pointer;
+            background: #fff;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+        }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "./node_modules/three/build/three.module.js",
+                "three/examples/jsm/": "./node_modules/three/examples/jsm/",
+                "jszip": "./node_modules/jszip/dist/jszip.min.js",
+                "file-saver": "./node_modules/file-saver/dist/FileSaver.min.js"
+            }
+        }
+    </script>
+</head>
+<body>
+    <button id="exportBtn">Export OBJ+MTL+Zip</button>
+    <script type="module" src="main.js"></script>
+</body>
+</html>

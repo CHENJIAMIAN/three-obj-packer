@@ -1,0 +1,133 @@
+### Node.js ###
+# 忽略 node_modules 目录
+node_modules/
+npm-debug.log
+yarn-error.log
+yarn-debug.log
+.pnpm-debug.log
+.lock-wscript
+
+### Build Artifacts ###
+# 构建输出目录（根据项目可能为 dist, build, out 等）
+/dist/
+/build/
+/out/
+/.next/        # Next.js
+/.nuxt/        # Nuxt.js
+/nuxt/
+
+### IDE and Editors ###
+# VS Code
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# IntelliJ IDEs (e.g. WebStorm, PhpStorm)
+.idea/
+
+# Vim
+*.swp
+*.swo
+.*.un~
+Session.vim
+.vimrc~
+
+# Emacs
+*~
+\#*\#
+/.emacs.desktop
+/.emacs.desktop.lock
+.elc
+*/auto-save-list/
+.trash
+**/.fringes
+**/.cache
+**/.elc
+**/auto-save-list
+**/tramp
+**/.#*
+**/#*#
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+*.cab
+*.msi
+*.msm
+*.msp
+*.lnk
+
+### Logs and Databases ###
+logs
+*.log
+*.cache
+*.swp
+*.swo
+
+### Environment Variables ###
+# 环境变量文件（切勿提交敏感信息！）
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# 但可以保留 .env.example 作为模板
+!.env.example
+
+### Coverage and Testing ###
+coverage/
+.nyc_output/
+.cypress/
+
+### Bundle Analyzers ###
+/stats.json
+
+### Misc ###
+# 锁定文件
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# 如果你使用 pnpm，可以保留 pnpm-lock.yaml，否则删除
+
+# 缓存目录
+.cache/
+vercel
+
+# Next.js
+.next/
+out/
+
+# Gatsby
+/public/
+/.cache/
+
+# Caches
+.nuxt/
+.cache/
+
+# Firebase
+.firebaserc
+
+# Local dev server
+.hydrogen/
+
+# Astro
+.astro/
+
+# Vite
+.temp/
+.temp_dev/
+
+# Snowpack
+.build/

@@ -1,0 +1,17 @@
+{
+  "name": "obj-mtl-exporter",
+  "version": "1.0.0",
+  "description": "OBJ+MTL+Texture Exporter for Three.js",
+  "main": "main.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "file-saver": "^2.0.5",
+    "jszip": "^3.10.1",
+    "three": "^0.164.1"
+  }
+}
