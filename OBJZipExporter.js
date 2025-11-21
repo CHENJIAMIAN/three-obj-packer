@@ -78,6 +78,7 @@ export class OBJZipExporter {
         const content = await this.zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 9 } });
         saveBlob(content, `${fileName || 'export'}.zip`);
         console.log('导出完成');
+        return content;
     }
 
     generateMTL(materials, textures, precision) {

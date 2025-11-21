@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OBJZipExporter } from './OBJZipExporter.js';
+import { ZipLoader } from './ZipLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
@@ -77,7 +78,23 @@ animate();
 // Export logic
 document.getElementById('exportBtn').addEventListener('click', async () => {
     const exporter = new OBJZipExporter();
-    await exporter.export(scene, 'export');
+    const blob = await exporter.export(scene, 'export');
+
+    if (confirm('导出成功！是否要立刻在当前场景中展示导出的模型？')) {
+        try {
+            const loader = new ZipLoader();
+            const object = await loader.load(blob);
+
+            clearModelGroup();
+            modelGroup.add(object);
+            frameObject(modelGroup);
+
+            console.log('Exported model loaded into scene.');
+        } catch (err) {
+            console.error('Failed to load exported model:', err);
+            alert('加载导出模型失败，请查看控制台。');
+        }
+    }
 });
 
 // Handle resize
