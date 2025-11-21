@@ -77,7 +77,7 @@ animate();
 
 // Export logic
 document.getElementById('exportBtn').addEventListener('click', async () => {
-    const exporter = new OBJZipExporter();
+    const exporter = new OBJZipExporter(renderer);
     const blob = await exporter.export(scene, 'export');
 
     if (confirm('导出成功！是否要立刻在当前场景中展示导出的模型？')) {

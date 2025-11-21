@@ -3,12 +3,12 @@ import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
 import * as JSZip from 'jszip';
 
 export class OBJZipExporter {
-    constructor() {
+    constructor(renderer) {
         const ZipCtor = (JSZip && JSZip.default) ? JSZip.default : (typeof window !== 'undefined' ? window.JSZip : null);
         if (!ZipCtor) throw new Error('JSZip 未正确加载');
         this.zip = new ZipCtor();
         this.objExporter = new OBJExporter();
-        this.textureUtils = new TextureUtils();
+        this.textureUtils = new TextureUtils(renderer);
     }
 
     /**
@@ -167,13 +167,21 @@ export class OBJZipExporter {
 }
 
 class TextureUtils {
-    constructor() {
+    constructor(renderer) {
+        this.renderer = renderer;
         this.canvas = document.createElement('canvas');
         this.ctx = this.canvas.getContext('2d');
     }
 
     async textureToBlob(texture) {
         if (!texture.image) return null;
+
+        // If we have a renderer, use it to extract the texture data correctly handling color spaces
+        if (this.renderer) {
+            return this.textureToBlobWithRenderer(texture);
+        }
+
+        // Fallback to simple canvas draw (may have color space issues)
         const image = texture.image;
         const width = image.width || image.videoWidth;
         const height = image.height || image.videoHeight;
@@ -190,6 +198,101 @@ class TextureUtils {
                 resolve(blob);
             }, 'image/png');
         });
+    }
+
+    async textureToBlobWithRenderer(texture) {
+        const width = texture.image.width || texture.image.videoWidth;
+        const height = texture.image.height || texture.image.videoHeight;
+
+        if (!width || !height) return null;
+
+        // Save current renderer state
+        const originalRenderTarget = this.renderer.getRenderTarget();
+        const originalOutputColorSpace = this.renderer.outputColorSpace;
+
+        // Setup render target
+        const renderTarget = new THREE.WebGLRenderTarget(width, height, {
+            minFilter: THREE.LinearFilter,
+            magFilter: THREE.LinearFilter,
+            format: THREE.RGBAFormat,
+            type: THREE.UnsignedByteType,
+            colorSpace: texture.colorSpace === THREE.SRGBColorSpace ? THREE.SRGBColorSpace : THREE.LinearSRGBColorSpace
+        });
+
+        // Setup scene for rendering texture
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+        const scene = new THREE.Scene();
+        const geometry = new THREE.PlaneGeometry(2, 2);
+        const material = new THREE.MeshBasicMaterial({
+            map: texture,
+            transparent: true,
+            toneMapped: false
+        });
+
+        // Handle flipY manually if needed, but PlaneGeometry UVs are standard (0,0 to 1,1)
+        // texture.flipY is handled by the shader sampling if map.flipY is true.
+        // However, GLTFLoader usually sets flipY=false.
+        // If we render to a target, we get the image as is.
+
+        // Note: If we want to preserve the exact pixel values, we should match the output color space
+        // to the texture's color space.
+        // If texture is sRGB, we want sRGB output.
+        // If texture is Linear, we want Linear output.
+        this.renderer.outputColorSpace = texture.colorSpace === THREE.SRGBColorSpace ? THREE.SRGBColorSpace : THREE.LinearSRGBColorSpace;
+
+        const mesh = new THREE.Mesh(geometry, material);
+        scene.add(mesh);
+
+        // Render
+        this.renderer.setRenderTarget(renderTarget);
+        this.renderer.clear();
+        this.renderer.render(scene, camera);
+
+        // Read pixels
+        const buffer = new Uint8Array(width * height * 4);
+        this.renderer.readRenderTargetPixels(renderTarget, 0, 0, width, height, buffer);
+
+        // Restore renderer state
+        this.renderer.setRenderTarget(originalRenderTarget);
+        this.renderer.outputColorSpace = originalOutputColorSpace;
+
+        // Cleanup
+        renderTarget.dispose();
+        geometry.dispose();
+        material.dispose();
+
+        // Flip Y if needed (readRenderTargetPixels reads from bottom-left, but Canvas expects top-left)
+        // Actually, readRenderTargetPixels returns pixels starting from bottom-left?
+        // WebGL coordinates are (0,0) at bottom-left.
+        // Canvas coordinates are (0,0) at top-left.
+        // So we usually need to flip Y when putting into canvas.
+        this.flipY(buffer, width, height);
+
+        // Put into canvas
+        this.canvas.width = width;
+        this.canvas.height = height;
+        const imageData = new ImageData(new Uint8ClampedArray(buffer), width, height);
+        this.ctx.putImageData(imageData, 0, 0);
+
+        return new Promise((resolve) => {
+            this.canvas.toBlob((blob) => {
+                resolve(blob);
+            }, 'image/png');
+        });
+    }
+
+    flipY(data, width, height) {
+        const stride = width * 4;
+        const row = new Uint8Array(stride);
+        for (let y = 0; y < height / 2; y++) {
+            const topOffset = y * stride;
+            const bottomOffset = (height - y - 1) * stride;
+
+            // Swap rows
+            row.set(data.subarray(topOffset, topOffset + stride));
+            data.copyWithin(topOffset, bottomOffset, bottomOffset + stride);
+            data.set(row, bottomOffset);
+        }
     }
 }
 
