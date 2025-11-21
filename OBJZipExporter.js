@@ -173,107 +173,136 @@ class TextureUtils {
         this.ctx = this.canvas.getContext('2d');
     }
 
+    /**
+    * 将 Three.js 纹理（Texture）转换为 Blob 对象（可用于下载或上传）
+    * 
+    * 优先使用 WebGL 渲染器精确提取纹理（保持颜色空间、透明度等），否则降级为 Canvas 2D 绘图
+    * 
+    * @param {THREE.Texture} texture - 要转换的纹理对象
+    * @returns {Promise<Blob|null>} 返回包含图像数据的 Blob，失败时返回 null
+    */
     async textureToBlob(texture) {
+        // 如果纹理没有关联图像数据（例如未加载完成），直接返回 null
         if (!texture.image) return null;
 
-        // If we have a renderer, use it to extract the texture data correctly handling color spaces
+        // 如果当前存在 Three.js 渲染器（renderer），则使用更精确的方式提取纹理
         if (this.renderer) {
             return this.textureToBlobWithRenderer(texture);
         }
 
-        // Fallback to simple canvas draw (may have color space issues)
+        // 降级方案：直接使用 Canvas 2D 绘图（简单但可能有颜色空间偏差）
         const image = texture.image;
-        const width = image.width || image.videoWidth;
-        const height = image.height || image.videoHeight;
+        const width = image.width || image.videoWidth;  // 获取图像宽度（支持图片/视频）
+        const height = image.height || image.videoHeight; // 获取图像高度
+
+        // 如果宽高无效，无法绘制，返回 null
         if (width === 0 || height === 0) return null;
+
+        // 设置 canvas 尺寸与图像一致
         this.canvas.width = width;
         this.canvas.height = height;
+
+        // 如果纹理设置了 flipY（翻转Y轴），需要在 Canvas 中手动处理
+        // Three.js 中 flipY=true 表示图像需要上下翻转，而 Canvas 默认不翻转
         if (texture.flipY) {
-            this.ctx.translate(0, height);
-            this.ctx.scale(1, -1);
+            this.ctx.translate(0, height);        // 原点移到左下角
+            this.ctx.scale(1, -1);                // Y轴缩放为 -1，实现翻转
         }
+
+        // 将图像绘制到 canvas 上（已处理翻转）
         this.ctx.drawImage(image, 0, 0, width, height);
+
+        // 将 canvas 内容转换为 Blob（PNG 格式）
         return new Promise((resolve) => {
             this.canvas.toBlob((blob) => {
-                resolve(blob);
+                resolve(blob); // 返回生成的 Blob
             }, 'image/png');
         });
     }
 
+    /**
+     * 使用 Three.js 渲染器精确提取纹理像素数据
+     * 
+     * 优势：
+     * - 正确处理颜色空间（sRGB / Linear）
+     * - 支持从 GPU 中读取真实渲染结果
+     * - 可提取动态纹理、视频、FBO 输出等
+     * 
+     * @param {THREE.Texture} texture - 要转换的纹理
+     * @returns {Promise<Blob|null>} 返回 Blob，失败返回 null
+     */
     async textureToBlobWithRenderer(texture) {
-        const width = texture.image.width || texture.image.videoWidth;
-        const height = texture.image.height || texture.image.videoHeight;
+        const image = texture.image;
+        const width = image.width || image.videoWidth;
+        const height = image.height || image.videoHeight;
 
+        // 宽高无效则返回 null
         if (!width || !height) return null;
 
-        // Save current renderer state
-        const originalRenderTarget = this.renderer.getRenderTarget();
-        const originalOutputColorSpace = this.renderer.outputColorSpace;
+        // 保存当前渲染器的状态，以便后续恢复
+        const originalRenderTarget = this.renderer.getRenderTarget();        // 原始渲染目标
+        const originalOutputColorSpace = this.renderer.outputColorSpace;     // 原始输出颜色空间
 
-        // Setup render target
+        // 创建一个离屏渲染目标（WebGLRenderTarget），用于渲染该纹理
         const renderTarget = new THREE.WebGLRenderTarget(width, height, {
-            minFilter: THREE.LinearFilter,
-            magFilter: THREE.LinearFilter,
-            format: THREE.RGBAFormat,
-            type: THREE.UnsignedByteType,
-            colorSpace: texture.colorSpace === THREE.SRGBColorSpace ? THREE.SRGBColorSpace : THREE.LinearSRGBColorSpace
+            minFilter: THREE.LinearFilter,     // 缩小滤波：线性插值
+            magFilter: THREE.LinearFilter,     // 放大滤波：线性插值
+            format: THREE.RGBAFormat,          // 格式：RGBA
+            type: THREE.UnsignedByteType,      // 像素类型：8位无符号整数（0-255）
+            colorSpace: texture.colorSpace === THREE.SRGBColorSpace
+                ? THREE.SRGBColorSpace         // 输出颜色空间与纹理一致
+                : THREE.LinearSRGBColorSpace
         });
 
-        // Setup scene for rendering texture
+        // 创建正交相机（覆盖整个视口）
         const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+        // 创建一个新场景，并添加一个平面网格来显示纹理
         const scene = new THREE.Scene();
-        const geometry = new THREE.PlaneGeometry(2, 2);
+        const geometry = new THREE.PlaneGeometry(2, 2); // 平面大小为 2x2，正好填满 NDC 空间
         const material = new THREE.MeshBasicMaterial({
-            map: texture,
-            transparent: true,
-            toneMapped: false
+            map: texture,           // 使用目标纹理
+            transparent: true,      // 支持透明
+            toneMapped: false       // 关闭色调映射，避免额外的颜色处理
         });
-
-        // Handle flipY manually if needed, but PlaneGeometry UVs are standard (0,0 to 1,1)
-        // texture.flipY is handled by the shader sampling if map.flipY is true.
-        // However, GLTFLoader usually sets flipY=false.
-        // If we render to a target, we get the image as is.
-
-        // Note: If we want to preserve the exact pixel values, we should match the output color space
-        // to the texture's color space.
-        // If texture is sRGB, we want sRGB output.
-        // If texture is Linear, we want Linear output.
-        this.renderer.outputColorSpace = texture.colorSpace === THREE.SRGBColorSpace ? THREE.SRGBColorSpace : THREE.LinearSRGBColorSpace;
 
         const mesh = new THREE.Mesh(geometry, material);
         scene.add(mesh);
 
-        // Render
-        this.renderer.setRenderTarget(renderTarget);
-        this.renderer.clear();
-        this.renderer.render(scene, camera);
+        // 设置渲染器输出颜色空间，确保颜色准确（尤其是 sRGB vs linear）
+        this.renderer.outputColorSpace =
+            texture.colorSpace === THREE.SRGBColorSpace
+                ? THREE.SRGBColorSpace
+                : THREE.LinearSRGBColorSpace;
 
-        // Read pixels
+        // 开始渲染：将场景渲染到离屏目标
+        this.renderer.setRenderTarget(renderTarget);
+        this.renderer.clear();               // 清除缓冲区
+        this.renderer.render(scene, camera); // 渲染场景
+
+        // 从渲染目标中读取像素数据（RGBA，每像素4字节）
         const buffer = new Uint8Array(width * height * 4);
         this.renderer.readRenderTargetPixels(renderTarget, 0, 0, width, height, buffer);
 
-        // Restore renderer state
+        // 恢复渲染器状态
         this.renderer.setRenderTarget(originalRenderTarget);
         this.renderer.outputColorSpace = originalOutputColorSpace;
 
-        // Cleanup
+        // 清理临时资源，防止内存泄漏
         renderTarget.dispose();
         geometry.dispose();
         material.dispose();
 
-        // Flip Y if needed (readRenderTargetPixels reads from bottom-left, but Canvas expects top-left)
-        // Actually, readRenderTargetPixels returns pixels starting from bottom-left?
-        // WebGL coordinates are (0,0) at bottom-left.
-        // Canvas coordinates are (0,0) at top-left.
-        // So we usually need to flip Y when putting into canvas.
+        // WebGL 的原点在左下角，Canvas 的原点在左上角，因此需要翻转 Y 轴
         this.flipY(buffer, width, height);
 
-        // Put into canvas
+        // 将翻转后的像素数据写入 canvas
         this.canvas.width = width;
         this.canvas.height = height;
         const imageData = new ImageData(new Uint8ClampedArray(buffer), width, height);
         this.ctx.putImageData(imageData, 0, 0);
 
+        // 最终将 canvas 转换为 Blob（PNG 格式）
         return new Promise((resolve) => {
             this.canvas.toBlob((blob) => {
                 resolve(blob);
@@ -281,6 +310,13 @@ class TextureUtils {
         });
     }
 
+    /**
+     * Y轴翻转像素数据（用于将 WebGL 像素布局转换为 Canvas 格式）
+     * 
+     * @param {Uint8Array} buffer - 像素缓冲区（RGBA，尺寸：width * height * 4）
+     * @param {number} width - 图像宽度
+     * @param {number} height - 图像高度
+     */
     flipY(data, width, height) {
         const stride = width * 4;
         const row = new Uint8Array(stride);
