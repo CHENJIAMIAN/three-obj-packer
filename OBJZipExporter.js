@@ -26,13 +26,23 @@ export class OBJZipExporter {
         const materials = new Map();
         const textures = new Map();
         const texturePromises = [];
+
         scene.traverse((child) => {
             if (child.isMesh && child.material) {
                 const mats = Array.isArray(child.material) ? child.material : [child.material];
                 mats.forEach(mat => {
                     if (typeof mat.name !== 'string' || !mat.name) mat.name = `Material_${mat.uuid.slice(0, 8)}`;
                     materials.set(mat.name, mat);
-                    const maps = [mat.map, mat.normalMap, mat.alphaMap, mat.specularMap];
+
+                    const maps = [
+                        mat.map,
+                        mat.normalMap,
+                        mat.alphaMap,
+                        mat.specularMap,
+                        mat.emissiveMap,
+                        mat.bumpMap
+                    ];
+
                     maps.forEach(tex => {
                         if (tex && tex.image && !textures.has(tex.uuid)) {
                             const name = `tex_${tex.uuid.slice(0, 8)}.png`;
@@ -53,12 +63,14 @@ export class OBJZipExporter {
         // 生成 OBJ 文本内容
         const rawObjContent = this.objExporter.parse(scene);
         const precision = (options && typeof options.precision === 'number') ? Math.max(0, Math.min(10, options.precision)) : 6;
+
+        // 移除 OBJExporter 生成的默认 mtllib 语句
         const sanitizedObjContent = rawObjContent.replace(/^mtllib\s+.*$/gm, '');
         const objContent = this.formatOBJPrecision(sanitizedObjContent, precision);
 
-        // 固定的 MTL 文件名（满足用户要求）
+        // 固定的 MTL 文件名
         const mtlFileName = 'materials.mtl';
-        // 在 OBJ 文件头部插入 mtllib 引用，指向固定的 materials.mtl
+        // 在 OBJ 文件头部插入 mtllib 引用
         const outputObj = `mtllib ${mtlFileName}\n` + objContent;
 
         const mtlContent = this.generateMTL(materials, textures, precision);
@@ -67,14 +79,14 @@ export class OBJZipExporter {
         this.zip.file('model.obj', outputObj);
         this.zip.file('materials.mtl', mtlContent);
 
-        // 写入纹理图片到 ZIP 顶层（文件名与 MTL 引用一致）
+        // 写入纹理图片到 ZIP 顶层
         textures.forEach((tex) => {
             if (tex && tex.blob) {
                 this.zip.file(tex.name, tex.blob);
             }
         });
 
-        // 生成并触发下载（压缩包文件名可由外部传入）
+        // 生成并触发下载
         const content = await this.zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 9 } });
         saveBlob(content, `${fileName || 'export'}.zip`);
         console.log('导出完成');
@@ -85,6 +97,20 @@ export class OBJZipExporter {
         let output = '# Created by Three.js OBJZipExporter\n';
 
         const fmt = (v) => Number(v).toFixed(precision);
+
+        // 辅助函数：生成纹理行的通用参数 (-o offset, -s scale)
+        const getTexParams = (map) => {
+            let params = '';
+            // 检查重复/缩放 (repeat)
+            if (map.repeat && (map.repeat.x !== 1 || map.repeat.y !== 1)) {
+                params += ` -s ${fmt(map.repeat.x)} ${fmt(map.repeat.y)} 1`; // z轴通常为1
+            }
+            // 检查偏移 (offset)
+            if (map.offset && (map.offset.x !== 0 || map.offset.y !== 0)) {
+                params += ` -o ${fmt(map.offset.x)} ${fmt(map.offset.y)} 0`;
+            }
+            return params;
+        };
 
         materials.forEach((mat) => {
             output += `\nnewmtl ${mat.name || 'Material_' + mat.id}\n`;
@@ -100,6 +126,7 @@ export class OBJZipExporter {
             } else {
                 output += `Ks ${fmt(0.5)} ${fmt(0.5)} ${fmt(0.5)}\n`;
             }
+
             const emissive = mat.emissive || new THREE.Color(0, 0, 0);
             output += `Ke ${fmt(emissive.r)} ${fmt(emissive.g)} ${fmt(emissive.b)}\n`;
 
@@ -109,21 +136,43 @@ export class OBJZipExporter {
             const hasSpecular = !!(mat.specular || mat.specularMap);
             const hasTransparency = opacity < 1 || !!mat.alphaMap;
             output += `${hasTransparency ? 'illum 4' : (hasSpecular ? 'illum 2' : 'illum 1')}\n`;
+
+            // --- 纹理输出部分 (增加了 -s 和 -o 的支持) ---
+
             if (mat.map && textures.has(mat.map.uuid)) {
                 const tex = textures.get(mat.map.uuid);
-                output += `map_Kd ${tex.name}\n`;
+                output += `map_Kd${getTexParams(mat.map)} ${tex.name}\n`;
             }
+
             if (mat.specularMap && textures.has(mat.specularMap.uuid)) {
                 const tex = textures.get(mat.specularMap.uuid);
-                output += `map_Ks ${tex.name}\n`;
+                output += `map_Ks${getTexParams(mat.specularMap)} ${tex.name}\n`;
             }
+
+            if (mat.emissiveMap && textures.has(mat.emissiveMap.uuid)) {
+                const tex = textures.get(mat.emissiveMap.uuid);
+                output += `map_Ke${getTexParams(mat.emissiveMap)} ${tex.name}\n`;
+            }
+
             if (mat.alphaMap && textures.has(mat.alphaMap.uuid)) {
                 const tex = textures.get(mat.alphaMap.uuid);
-                output += `map_d ${tex.name}\n`;
+                output += `map_d${getTexParams(mat.alphaMap)} ${tex.name}\n`;
             }
+
+            // map_Bump 特殊处理：增加 -bm 参数
+            if (mat.bumpMap && textures.has(mat.bumpMap.uuid)) {
+                const tex = textures.get(mat.bumpMap.uuid);
+                const scale = (mat.bumpScale !== undefined) ? mat.bumpScale : 1;
+                let extra = getTexParams(mat.bumpMap);
+                if (scale !== 1) {
+                    extra = ` -bm ${fmt(scale)}` + extra; // -bm 放在最前面
+                }
+                output += `map_Bump${extra} ${tex.name}\n`;
+            }
+
             if (mat.normalMap && textures.has(mat.normalMap.uuid)) {
                 const tex = textures.get(mat.normalMap.uuid);
-                output += `map_Bump ${tex.name}\n`;
+                output += `norm${getTexParams(mat.normalMap)} ${tex.name}\n`;
             }
         });
 
