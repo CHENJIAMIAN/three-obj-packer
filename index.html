@@ -12,23 +12,24 @@
         }
 
         #exportBtn {
-            position: absolute;
-            top: 20px;
-            left: 20px;
-            padding: 10px 20px;
-            font-size: 16px;
-            cursor: pointer;
-            background: #fff;
-            border: 1px solid #ccc;
-            border-radius: 4px;
+            /* Styles handled inline for simplicity in this demo, or can be moved here */
         }
     </style>
 </head>
 
 <body>
-    <button id="importBtn">导入GLB</button>
+    <div style="position: absolute; top: 20px; left: 20px; display: flex; gap: 10px; align-items: center;">
+        <button id="importBtn" style="padding: 10px 20px; font-size: 16px; cursor: pointer;">导入GLB</button>
+        <select id="presetSelect" style="padding: 10px; font-size: 16px; cursor: pointer;">
+            <option value="ARCHIVE">存档级 (High Quality)</option>
+            <option value="STANDARD" selected>标准级 (Balanced)</option>
+            <option value="PREVIEW">预览级 (Low Poly)</option>
+        </select>
+        <button id="exportBtn"
+            style="padding: 10px 20px; font-size: 16px; cursor: pointer; background: #4CAF50; color: white; border: none; border-radius: 4px;">导出
+            OBJ+MTL+Zip</button>
+    </div>
     <input id="glbFileInput" type="file" accept=".glb" style="display:none" />
-    <button id="exportBtn">导出 OBJ+MTL+Zip</button>
     <script type="module" src="/main.js"></script>
 </body>
 

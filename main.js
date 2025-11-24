@@ -77,8 +77,9 @@ animate();
 
 // Export logic
 document.getElementById('exportBtn').addEventListener('click', async () => {
+    const preset = document.getElementById('presetSelect').value;
     const exporter = new OBJZipExporter(renderer);
-    const blob = await exporter.export(scene, 'export');
+    const blob = await exporter.export(scene, 'export', { preset });
 
     if (confirm('导出成功！是否要立刻在当前场景中展示导出的模型？')) {
         try {
