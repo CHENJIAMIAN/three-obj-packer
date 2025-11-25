@@ -76,27 +76,49 @@ function animate() {
 animate();
 
 // Export logic
-document.getElementById('exportBtn').addEventListener('click', async () => {
-    const preset = document.getElementById('presetSelect').value;
-    const exporter = new OBJZipExporter(renderer);
-    const blob = await exporter.export(scene, 'export', { preset });
-
-    if (confirm('导出成功！是否要立刻在当前场景中展示导出的模型？')) {
-        try {
-            const loader = new ZipLoader();
-            const object = await loader.load(blob);
-
-            clearModelGroup();
-            modelGroup.add(object);
-            frameObject(modelGroup);
-
-            console.log('Exported model loaded into scene.');
-        } catch (err) {
-            console.error('Failed to load exported model:', err);
-            alert('加载导出模型失败，请查看控制台。');
+// Export logic
+const exportBtn = document.getElementById('exportBtn');
+if (exportBtn) {
+    exportBtn.addEventListener('click', () => {
+        if (window.ExportUI) {
+            window.ExportUI.open();
+        } else {
+            console.error('ExportUI not found');
         }
-    }
-});
+    });
+}
+
+// Handle export callback from Vue
+if (window.ExportUI) {
+    window.ExportUI.setExportCallback(async ({ precision, filename }) => {
+        // Map UI precision to Exporter presets
+        const presetMap = {
+            'high': 'ARCHIVE',
+            'balanced': 'STANDARD',
+            'low': 'PREVIEW'
+        };
+        const preset = presetMap[precision] || 'STANDARD';
+
+        const exporter = new OBJZipExporter(renderer);
+        const blob = await exporter.export(scene, filename || 'export', { preset });
+
+        if (confirm('导出成功！是否要立刻在当前场景中展示导出的模型？')) {
+            try {
+                const loader = new ZipLoader();
+                const object = await loader.load(blob);
+
+                clearModelGroup();
+                modelGroup.add(object);
+                frameObject(modelGroup);
+
+                console.log('Exported model loaded into scene.');
+            } catch (err) {
+                console.error('Failed to load exported model:', err);
+                alert('加载导出模型失败，请查看控制台。');
+            }
+        }
+    });
+}
 
 // Handle resize
 window.addEventListener('resize', () => {

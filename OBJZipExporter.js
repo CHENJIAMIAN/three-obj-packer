@@ -55,7 +55,10 @@ export class OBJZipExporter {
 
         console.time('Industrial Export');
 
-        const config = { ...EXPORT_PRESETS.STANDARD, ...(typeof options === 'string' ? EXPORT_PRESETS[options] : options) };
+        let userOptions = typeof options === 'string' ? { preset: options } : options;
+        const presetName = userOptions.preset || 'STANDARD';
+        const baseConfig = EXPORT_PRESETS[presetName] || EXPORT_PRESETS.STANDARD;
+        const config = { ...baseConfig, ...userOptions };
         const precisionMult = CONFIG.PRECISION_MULTIPLIERS[config.precision] || 100000;
 
         // 1. 收集渲染列表 (不克隆，只存引用)
