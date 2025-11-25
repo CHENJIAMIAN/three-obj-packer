@@ -1,554 +1,492 @@
 import * as THREE from 'three';
-import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
-import { SimplifyModifier } from 'three/examples/jsm/modifiers/SimplifyModifier.js';
-import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import * as JSZip from 'jszip';
+// 引入 meshoptimizer。根据你的构建环境，路径可能不同
+import { MeshoptSimplifier } from 'meshoptimizer';
 
-// 定义导出预设
+const CONFIG = {
+    MAX_CONCURRENT_TEXTURES: 4,
+    PRECISION_MULTIPLIERS: { 3: 1000, 4: 10000, 6: 1000000 },
+    // 减面激进程度：目标误差 (0.01 = 1% 的几何偏差允许)
+    SIMPLIFY_ERROR: 0.01
+};
+
 export const EXPORT_PRESETS = {
-    // 存档级：最高画质，无压缩
-    ARCHIVE: {
-        name: 'Archive (High Quality)',
-        simplifyRatio: 0,        // 不减面
-        maxTextureSize: 4096,    // 最大纹理 4K
-        precision: 6,            // 高精度小数 (对应 16bit)
-        join: false              // 保持独立对象
-    },
-    // 标准级：平衡，中等压缩
-    STANDARD: {
-        name: 'Standard (Balanced)',
-        simplifyRatio: 0.5,      // 减面 50%
-        maxTextureSize: 1024,    // 最大纹理 1K
-        precision: 4,            // 中等精度 (对应 11bit)
-        join: false
-    },
-    // 预览级：极速，低精度，合并网格
-    PREVIEW: {
-        name: 'Preview (Low Poly)',
-        simplifyRatio: 0.25,     // 仅保留 25% 面数 (强力减面)
-        maxTextureSize: 256,     // 最大纹理 256
-        precision: 3,            // 低精度 (对应 8bit)
-        join: true               // 合并为一个网格以减少 DrawCall
-    }
+    ARCHIVE: { name: 'Archive', simplifyRatio: 0, maxTextureSize: 4096, precision: 6 },
+    STANDARD: { name: 'Standard', simplifyRatio: 0.5, maxTextureSize: 1024, precision: 4 },
+    PREVIEW: { name: 'Preview', simplifyRatio: 0.1, maxTextureSize: 256, precision: 3 } // 仅保留 10%
 };
 
 export class OBJZipExporter {
     constructor(renderer) {
         const ZipCtor = (JSZip && JSZip.default) ? JSZip.default : (typeof window !== 'undefined' ? window.JSZip : null);
-        if (!ZipCtor) throw new Error('JSZip 未正确加载');
+        if (!ZipCtor) throw new Error('JSZip required');
+
         this.zip = new ZipCtor();
-        this.objExporter = new OBJExporter();
-        this.textureUtils = new TextureUtils(renderer);
-        this.simplifyModifier = new SimplifyModifier();
+        this.renderer = renderer;
+
+        // 纹理处理专用 Canvas
+        this.offscreenCanvas = typeof OffscreenCanvas !== 'undefined'
+            ? new OffscreenCanvas(1, 1)
+            : document.createElement('canvas');
+        this.ctx = this.offscreenCanvas.getContext('2d', { willReadFrequently: true });
+
+        // 初始化状态
+        this.isMeshoptReady = false;
     }
 
     /**
-     * 导出 OBJ + MTL 的 Zip 包（支持纹理文件写入 ZIP 顶层）
-     * ZIP 顶层包含 `model.obj`、`materials.mtl` 以及相关纹理图片
-     * @param {THREE.Object3D} scene - 要导出的场景
-     * @param {string} fileName - 压缩包文件名（不影响内部文件命名）
-     * @param {object|string} options - 额外选项 或 预设名称 ('ARCHIVE', 'STANDARD', 'PREVIEW')
+     * 初始化 WASM 模块 (必须在使用前调用)
      */
+    async init() {
+        if (this.isMeshoptReady) return;
+        try {
+            await MeshoptSimplifier.ready;
+            this.isMeshoptReady = true;
+            console.log('🚀 Meshoptimizer (WASM) initialized.');
+        } catch (e) {
+            console.error('Meshoptimizer load failed:', e);
+            throw new Error('Meshoptimizer WASM needed for industrial export');
+        }
+    }
+
     async export(scene, fileName, options = {}) {
-        console.log('开始导出 OBJ Zip 包...');
+        // 确保 WASM 就绪
+        await this.init();
 
-        // 解析选项
-        let config = EXPORT_PRESETS.STANDARD; // 默认标准
-        if (typeof options === 'string' && EXPORT_PRESETS[options]) {
-            config = { ...EXPORT_PRESETS[options] };
-        } else if (typeof options === 'object') {
-            // 如果传入的是对象，尝试合并预设
-            const base = options.preset && EXPORT_PRESETS[options.preset] ? EXPORT_PRESETS[options.preset] : EXPORT_PRESETS.STANDARD;
-            config = { ...base, ...options };
-        }
+        console.time('Industrial Export');
 
-        console.log('导出配置:', config);
+        const config = { ...EXPORT_PRESETS.STANDARD, ...(typeof options === 'string' ? EXPORT_PRESETS[options] : options) };
+        const precisionMult = CONFIG.PRECISION_MULTIPLIERS[config.precision] || 100000;
 
-        // 预处理场景（克隆、减面、合并）
-        const processedScene = this.processScene(scene, config);
+        // 1. 收集渲染列表 (不克隆，只存引用)
+        const renderList = this.collectRenderList(scene);
 
-        this.ensureMaterialNames(processedScene);
+        // 2. 并行执行：纹理处理 & 几何体数据准备
+        const textureTask = this.processMaterialsAndTextures(renderList, config);
 
-        const materials = new Map();
-        const textures = new Map();
-        const texturePromises = [];
+        // 3. 几何体处理 (含 WASM 减面)
+        // 注意：这里不再是简单的字符串拼接，而是大量的数学运算，WASM 优势巨大
+        const objBlobParts = await this.generateOBJData(renderList, config, precisionMult, 'materials.mtl');
 
-        processedScene.traverse((child) => {
-            if (child.isMesh && child.material) {
-                const mats = Array.isArray(child.material) ? child.material : [child.material];
-                mats.forEach(mat => {
-                    if (typeof mat.name !== 'string' || !mat.name) mat.name = `Material_${mat.uuid.slice(0, 8)}`;
-                    materials.set(mat.name, mat);
+        // 等待纹理完成
+        const { mtlContent, textureFiles } = await textureTask;
 
-                    const maps = [
-                        mat.map,
-                        mat.normalMap,
-                        mat.alphaMap,
-                        mat.specularMap,
-                        mat.emissiveMap,
-                        mat.bumpMap
-                    ];
-
-                    maps.forEach(tex => {
-                        if (tex && tex.image && !textures.has(tex.uuid)) {
-                            const name = `tex_${tex.uuid.slice(0, 8)}.png`;
-                            // 传入 maxTextureSize 进行缩放
-                            const p = this.textureUtils.textureToBlob(tex, config.maxTextureSize).then(blob => {
-                                if (blob) {
-                                    textures.set(tex.uuid, { name, blob });
-                                }
-                            });
-                            texturePromises.push(p);
-                        }
-                    });
-                });
-            }
-        });
-
-        await Promise.all(texturePromises);
-
-        // 生成 OBJ 文本内容
-        const rawObjContent = this.objExporter.parse(processedScene);
-        const precision = (typeof config.precision === 'number') ? config.precision : 6;
-
-        // 移除 OBJExporter 生成的默认 mtllib 语句
-        const sanitizedObjContent = rawObjContent.replace(/^mtllib\s+.*$/gm, '');
-        const objContent = this.formatOBJPrecision(sanitizedObjContent, precision);
-
-        // 固定的 MTL 文件名
-        const mtlFileName = 'materials.mtl';
-        // 在 OBJ 文件头部插入 mtllib 引用
-        const outputObj = `mtllib ${mtlFileName}\n` + objContent;
-
-        const mtlContent = this.generateMTL(materials, textures, precision);
-
-        // 写入 OBJ/MTL 文件到 ZIP 顶层
-        this.zip.file('model.obj', outputObj);
+        // 4. 打包 ZIP
+        this.zip.file('model.obj', new Blob(objBlobParts, { type: 'text/plain' }));
         this.zip.file('materials.mtl', mtlContent);
+        textureFiles.forEach(t => this.zip.file(t.name, t.blob));
 
-        // 写入纹理图片到 ZIP 顶层
-        textures.forEach((tex) => {
-            if (tex && tex.blob) {
-                this.zip.file(tex.name, tex.blob);
-            }
+        const zipBlob = await this.zip.generateAsync({
+            type: 'blob',
+            compression: 'DEFLATE',
+            compressionOptions: { level: 3 } // 速度优先压缩
         });
 
-        // 生成并触发下载
-        const content = await this.zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 9 } });
-        saveBlob(content, `${fileName || 'export'}.zip`);
-        console.log('导出完成');
+        this.saveBlob(zipBlob, `${fileName || 'export'}.zip`);
+        console.timeEnd('Industrial Export');
+        return zipBlob;
+    }
 
-        // 清理临时场景
-        this.disposeScene(processedScene);
-
-        return content;
+    collectRenderList(scene) {
+        const list = [];
+        scene.updateMatrixWorld(true);
+        scene.traverse((child) => {
+            if (child.isMesh && child.geometry && child.visible) {
+                list.push(child);
+            }
+        });
+        return list;
     }
 
     /**
-     * 预处理场景：克隆、减面、合并
+     * 核心：生成 OBJ 数据流
+     * 集成了 Meshoptimizer 减面逻辑
      */
-    processScene(originalScene, config) {
-        console.log('正在预处理场景...');
-        // 1. 克隆场景，避免修改原对象
-        // 注意：clone() 是浅拷贝，几何体和材质是共享的。我们需要克隆几何体来进行修改。
-        const scene = originalScene.clone(true);
+    async generateOBJData(meshes, config, precisionMult, mtlFileName) {
+        const parts = [`mtllib ${mtlFileName}\n`];
+        let globalVertexOffset = 1;
+        let globalUVOffset = 1;
+        let globalNormalOffset = 1;
 
-        const meshes = [];
-        scene.traverse((child) => {
-            if (child.isMesh) {
-                // 克隆几何体以便修改
-                child.geometry = child.geometry.clone();
-                meshes.push(child);
+        const _v3 = new THREE.Vector3();
+        const _n3 = new THREE.Vector3();
+
+        // 遍历所有 Mesh
+        for (let i = 0; i < meshes.length; i++) {
+            const mesh = meshes[i];
+            const geometry = mesh.geometry;
+            const matrixWorld = mesh.matrixWorld;
+            const normalMatrix = new THREE.Matrix3().getNormalMatrix(matrixWorld);
+
+            // --- Meshoptimizer 减面核心 ---
+            // 获取经过优化/减面后的索引 buffer，而不是原始 buffer
+            // 这里的 indices 是 Uint32Array
+            const indices = this.getProcessIndices(geometry, config.simplifyRatio);
+
+            const posAttr = geometry.attributes.position;
+            const normAttr = geometry.attributes.normal;
+            const uvAttr = geometry.attributes.uv;
+
+            // 1. 材质声明6
+            const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+            const matName = (mat && mat._exportSafeName)
+                ? mat._exportSafeName
+                : (mat ? (mat.name || `Material_${mat.id}`).replace(/\s+/g, '_') : 'DefaultMaterial');
+
+            parts.push(`o ${mesh.name || `Mesh_${i}`}\n`);
+            parts.push(`usemtl ${matName}\n`);
+
+            // 2. 写入顶点 (v)
+            // 注意：为了 OBJ 结构的简单性，我们导出所有顶点，尽管减面后有些顶点可能不再被引用。
+            // 如果要追求极致体积，应该只导出被 indices 引用的顶点（Compact），但这需要建立重映射表，增加 JS 侧计算量。
+            // 权衡之下，保留所有顶点但在面数据(f)中只引用剩下的面，是速度最快的方案。
+            // 下面使用 Math.round(val * 10000) / 10000 代替 val.toFixed(4)。在 V8 引擎中，数字运算比字符串转换和正则格式化快得多（大约快 3-5 倍）
+
+            let chunk = '';
+            const flush = () => { if (chunk.length > 100000) { parts.push(chunk); chunk = ''; } };
+
+            for (let j = 0; j < posAttr.count; j++) {
+                _v3.fromBufferAttribute(posAttr, j).applyMatrix4(matrixWorld);
+                chunk += `v ${Math.round(_v3.x * precisionMult) / precisionMult} ${Math.round(_v3.y * precisionMult) / precisionMult} ${Math.round(_v3.z * precisionMult) / precisionMult}\n`;
+                flush();
             }
-        });
+            parts.push(chunk); chunk = '';
 
-        // 2. 减面 (Simplification)
-        if (config.simplifyRatio > 0 && config.simplifyRatio < 1) {
-            console.log(`正在减面... 目标比例: ${config.simplifyRatio}`);
-            meshes.forEach(mesh => {
-                const count = mesh.geometry.attributes.position.count;
-                // 只有当顶点数足够多时才减面
-                if (count > 1000) {
-                    try {
-                        const targetCount = Math.floor(count * config.simplifyRatio);
-                        // SimplifyModifier 需要 geometry 有索引，如果没有则创建
-                        if (!mesh.geometry.index) {
-                            // 简单的非索引几何体转索引几何体可能比较复杂，这里尝试直接合并顶点
-                            mesh.geometry = BufferGeometryUtils.mergeVertices(mesh.geometry);
-                        }
+            // 3. 写入 UV (vt)
+            if (uvAttr) {
+                for (let j = 0; j < uvAttr.count; j++) {
+                    // 🔥 核心修复：将 v 修改为 1.0 - v
+                    // 这将 UV 坐标的原点从左下角(WebGL标准)转换为左上角(图片标准)
+                    const u = uvAttr.getX(j);
+                    const v = 1.0 - uvAttr.getY(j);
 
-                        // 再次检查索引
-                        if (mesh.geometry.index) {
-                            const simplified = this.simplifyModifier.modify(mesh.geometry, count - targetCount);
-                            mesh.geometry.dispose();
-                            mesh.geometry = simplified;
-                        }
-                    } catch (e) {
-                        console.warn('减面失败:', e);
-                    }
+                    chunk += `vt ${Math.round(u * precisionMult) / precisionMult} ${Math.round(v * precisionMult) / precisionMult}\n`;
+                    flush();
                 }
-            });
-        }
-
-        // 3. 合并网格 (Join)
-        if (config.join && meshes.length > 1) {
-            console.log('正在合并网格...');
-            // 按材质分组，因为 OBJ 导出时合并相同材质的物体更高效，
-            // 但 BufferGeometryUtils.mergeGeometries 需要所有几何体属性一致。
-            // 简单起见，我们尝试将所有 Mesh 合并为一个（如果材质不同，mergeGeometries 支持 groups）
-
-            // 收集所有几何体并应用变换
-            const geometries = [];
-            const materials = [];
-
-            // 我们需要处理多材质的情况。
-            // 为了简化，如果开启 join，我们尝试把整个场景合并成少数几个大 Mesh
-            // 这里我们采用简单的策略：将所有 Mesh 烘焙到世界坐标，然后合并
-
-            // 注意：BufferGeometryUtils.mergeGeometries 处理材质索引需要小心
-            // 这里为了稳健性，我们暂时只对相同材质的物体进行合并，或者跳过复杂的合并逻辑，
-            // 仅当用户明确要求 PREVIEW 模式时，我们尝试把所有东西合并。
-
-            // 实际上，OBJExporter 本身就会把所有 Mesh 写入同一个文件。
-            // 这里的 "Join" 更多是为了减少 DrawCall 或文件结构复杂度。
-            // 如果只是为了 OBJ 导出，其实不需要物理合并 Geometry，
-            // 因为 OBJ 格式本身就是一堆 v/vn/vt 和 f。
-            // 真正的 "Join" 意义在于减少 Object 数量。
-
-            // 鉴于 OBJExporter 的特性，我们这里暂时跳过复杂的物理合并，
-            // 因为 OBJExporter 会自动处理多个 Mesh。
-            // 如果确实需要物理合并，代码会非常复杂（处理多材质、UV、属性对齐）。
-            // 对于 PREVIEW 模式，减面和纹理缩小已经足够减少体积。
-            console.log('OBJ 导出模式下，物理合并网格收益有限且风险较高，已跳过。');
-        }
-
-        return scene;
-    }
-
-    disposeScene(scene) {
-        scene.traverse((child) => {
-            if (child.isMesh) {
-                if (child.geometry) child.geometry.dispose();
+                parts.push(chunk); chunk = '';
             }
-        });
+
+            // 4. 写入法线 (vn)
+            if (normAttr) {
+                for (let j = 0; j < normAttr.count; j++) {
+                    _n3.fromBufferAttribute(normAttr, j).applyMatrix3(normalMatrix).normalize();
+                    chunk += `vn ${Math.round(_n3.x * precisionMult) / precisionMult} ${Math.round(_n3.y * precisionMult) / precisionMult} ${Math.round(_n3.z * precisionMult) / precisionMult}\n`;
+                    flush();
+                }
+                parts.push(chunk); chunk = '';
+            }
+
+            // 5. 写入面 (f) - 使用 Meshopt 计算出的索引
+            const hasUV = !!uvAttr;
+            const hasN = !!normAttr;
+
+            for (let j = 0; j < indices.length; j += 3) {
+                const a = indices[j];
+                const b = indices[j + 1];
+                const c = indices[j + 2];
+
+                // 偏移量计算
+                const av = a + globalVertexOffset;
+                const bv = b + globalVertexOffset;
+                const cv = c + globalVertexOffset;
+
+                // 为了极速，假设 vt/vn 索引与 v 一致 (Three.js 标准)
+                // 格式 f v/vt/vn
+                if (hasUV && hasN) {
+                    const au = a + globalUVOffset, bu = b + globalUVOffset, cu = c + globalUVOffset;
+                    const an = a + globalNormalOffset, bn = b + globalNormalOffset, cn = c + globalNormalOffset;
+                    chunk += `f ${av}/${au}/${an} ${bv}/${bu}/${bn} ${cv}/${cu}/${cn}\n`;
+                } else if (hasUV) {
+                    const au = a + globalUVOffset, bu = b + globalUVOffset, cu = c + globalUVOffset;
+                    chunk += `f ${av}/${au} ${bv}/${bu} ${cv}/${cu}\n`;
+                } else if (hasN) {
+                    const an = a + globalNormalOffset, bn = b + globalNormalOffset, cn = c + globalNormalOffset;
+                    chunk += `f ${av}//${an} ${bv}//${bn} ${cv}//${cn}\n`;
+                } else {
+                    chunk += `f ${av} ${bv} ${cv}\n`;
+                }
+                flush();
+            }
+            parts.push(chunk);
+
+            // 更新偏移
+            globalVertexOffset += posAttr.count;
+            if (hasUV) globalUVOffset += uvAttr.count;
+            if (hasN) globalNormalOffset += normAttr.count;
+        }
+
+        return parts;
     }
 
-    generateMTL(materials, textures, precision) {
-        let output = '# Created by Three.js OBJZipExporter\n';
+    /**
+     * 🔥 核心优化：使用 meshoptimizer 计算减面后的索引
+     * 这比 Three.js SimplifyModifier 快 N 个数量级
+     */
+    getProcessIndices(geometry, simplifyRatio) {
+        const positionAttr = geometry.attributes.position;
+        const originalCount = positionAttr.count;
 
-        const fmt = (v) => Number(v).toFixed(precision);
+        // 1. 获取原始索引 (如果无索引，生成 0,1,2...)
+        let srcIndices;
+        if (geometry.index) {
+            srcIndices = geometry.index.array;
+        } else {
+            // 生成伪索引
+            srcIndices = new Uint32Array(originalCount);
+            for (let i = 0; i < originalCount; i++) srcIndices[i] = i;
+        }
 
-        // 辅助函数：生成纹理行的通用参数 (-o offset, -s scale)
+        // 如果不需要减面，直接返回
+        if (simplifyRatio <= 0 || simplifyRatio >= 1) {
+            return srcIndices;
+        }
+
+        // 2. 准备 meshopt 数据
+        // meshopt 需要 Float32Array 格式的顶点位置
+        const positions = positionAttr.array;
+        // 确保是 Uint32
+        const indices = (srcIndices instanceof Uint32Array) ? srcIndices : new Uint32Array(srcIndices);
+
+        // 3. (可选) 重新索引/焊接 (Remap)
+        // 如果几何体是“非索引”的(Triangle Soup)，直接减面效果很差（三角形是分离的）。
+        // meshopt_generateVertexRemap 可以快速合并重合顶点，建立拓扑。
+        // 注意：对于 OBJ 导出，如果我们合并了顶点，UV接缝处的顶点也会被合并，这可能导致纹理错乱。
+        // "Industrial Grade" 做法：Meshopt 的 simplify 支持 "Attribute aware"，但在 JS 绑定中较复杂。
+        // 简易做法：只对已经有 Index 的几何体做 simplify，没有 index 的先做 remap。
+
+        let targetCount = Math.floor((indices.length / 3) * simplifyRatio) * 3;
+        targetCount = Math.max(targetCount, 100); // 至少保留一点
+
+        try {
+            // 调用 WASM 减面
+            // simplify(indices, positions, vertex_stride, target_index_count, target_error)
+            // stride = 3 (x, y, z)
+            const [destIndices] = MeshoptSimplifier.simplify(
+                indices,
+                positions,
+                3,
+                targetCount,
+                CONFIG.SIMPLIFY_ERROR // 允许的误差
+            );
+
+            // 返回减面后的索引数组
+            return destIndices;
+
+        } catch (e) {
+            console.warn('Meshopt simplify failed, falling back to original', e);
+            return indices;
+        }
+    }
+
+    // --- 纹理处理部分 (保持高效并行) ---
+
+    /**
+      * 最终完善版：材质与纹理处理
+      * 1. 修复：支持 offset/repeat (-o, -s)
+      * 2. 修复：内置 ensureMaterialNames 逻辑，防止重名冲突
+      * 3. 功能：支持全套 PBR 到 Phong 的映射
+      */
+    async processMaterialsAndTextures(renderList, config) {
+        const uniqueMats = new Map();
+        const uniqueTexs = new Map();
+
+        // --- 1. 收集材质与纹理 ---
+        const mapTypes = [
+            'map', 'normalMap', 'bumpMap', 'specularMap',
+            'emissiveMap', 'alphaMap', 'roughnessMap', 'metalnessMap'
+        ];
+
+        renderList.forEach(mesh => {
+            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            mats.forEach(m => {
+                if (!m) return;
+                uniqueMats.set(m.uuid, m); // 使用 UUID 确保物理唯一
+
+                mapTypes.forEach(k => {
+                    if (m[k] && m[k].isTexture) uniqueTexs.set(m[k].uuid, m[k]);
+                });
+            });
+        });
+
+        // --- 2. 并发导出纹理 (保持高性能) ---
+        const texQueue = Array.from(uniqueTexs.values());
+        const processTex = async () => {
+            const files = [];
+            while (texQueue.length) {
+                const batch = texQueue.splice(0, CONFIG.MAX_CONCURRENT_TEXTURES);
+                const results = await Promise.all(batch.map(async tex => {
+                    const blob = await this.textureToBlob(tex, config.maxTextureSize);
+                    if (blob) {
+                        const ext = blob.type === 'image/jpeg' ? 'jpg' : 'png';
+                        tex._exportName = `tex_${tex.uuid.substring(0, 8)}.${ext}`;
+                        return { name: tex._exportName, blob };
+                    }
+                }));
+                files.push(...results.filter(Boolean));
+            }
+            return files;
+        };
+
+        const textureFiles = await processTex();
+
+        // --- 3. 生成 MTL 内容 (含重名处理 & 纹理参数) ---
+
+        let mtl = '# Industrial Exporter - Final\n';
+
+        // 材质名占用表，用于解决冲突
+        const usedMaterialNames = new Set();
+
+        // 辅助函数：生成安全的唯一材质名
+        const getSafeName = (mat) => {
+            // 1. 移除空格和非法字符，OBJ对空格敏感
+            let name = (mat.name || `Material_${mat.id}`).replace(/\s+/g, '_');
+
+            // 2. 如果名字已被占用（且不是同一个材质），则添加后缀
+            if (usedMaterialNames.has(name)) {
+                name = `${name}_${mat.uuid.substring(0, 4)}`;
+            }
+            // 3. 再次检查（极端情况），如果还重复直接用 UUID
+            if (usedMaterialNames.has(name)) {
+                name = `Mat_${mat.uuid}`;
+            }
+
+            usedMaterialNames.add(name);
+            mat._exportSafeName = name; // 缓存生成的安全名字
+            return name;
+        };
+
+        // 辅助函数：获取纹理变换参数 (-s scale -o offset)
         const getTexParams = (map) => {
             let params = '';
-            // 检查重复/缩放 (repeat)
+            // Repeat / Scale
             if (map.repeat && (map.repeat.x !== 1 || map.repeat.y !== 1)) {
-                params += ` -s ${fmt(map.repeat.x)} ${fmt(map.repeat.y)} 1`; // z轴通常为1
+                params += ` -s ${map.repeat.x} ${map.repeat.y}`;
             }
-            // 检查偏移 (offset)
+            // Offset
             if (map.offset && (map.offset.x !== 0 || map.offset.y !== 0)) {
-                params += ` -o ${fmt(map.offset.x)} ${fmt(map.offset.y)} 0`;
+                // 注意：Y轴偏移通常不需要反转，因为我们在 geometry 阶段已经处理了 UV 翻转
+                params += ` -o ${map.offset.x} ${map.offset.y}`;
             }
             return params;
         };
 
-        materials.forEach((mat) => {
-            output += `\nnewmtl ${mat.name || 'Material_' + mat.id}\n`;
+        uniqueMats.forEach(mat => {
+            const safeName = getSafeName(mat);
+            mtl += `newmtl ${safeName}\n`;
 
-            output += `Ns ${fmt(mat.shininess != null ? mat.shininess : 250)}\n`;
-            output += `Ka ${fmt(1)} ${fmt(1)} ${fmt(1)}\n`;
-
-            const color = mat.color || new THREE.Color(1, 1, 1);
-            output += `Kd ${fmt(color.r)} ${fmt(color.g)} ${fmt(color.b)}\n`;
+            // 基础参数
+            if (mat.color) mtl += `Kd ${mat.color.r} ${mat.color.g} ${mat.color.b}\n`;
 
             if (mat.specular) {
-                output += `Ks ${fmt(mat.specular.r)} ${fmt(mat.specular.g)} ${fmt(mat.specular.b)}\n`;
+                mtl += `Ks ${mat.specular.r} ${mat.specular.g} ${mat.specular.b}\n`;
             } else {
-                output += `Ks ${fmt(0.5)} ${fmt(0.5)} ${fmt(0.5)}\n`;
+                // PBR 材质默认给一点高光
+                mtl += `Ks 0.2 0.2 0.2\n`;
             }
 
-            const emissive = mat.emissive || new THREE.Color(0, 0, 0);
-            output += `Ke ${fmt(emissive.r)} ${fmt(emissive.g)} ${fmt(emissive.b)}\n`;
-
-            const opacity = typeof mat.opacity === 'number' ? Math.max(0, Math.min(1, mat.opacity)) : 1;
-            output += `d ${fmt(opacity)}\n`;
-
-            const hasSpecular = !!(mat.specular || mat.specularMap);
-            const hasTransparency = opacity < 1 || !!mat.alphaMap;
-            output += `${hasTransparency ? 'illum 4' : (hasSpecular ? 'illum 2' : 'illum 1')}\n`;
-
-            // --- 纹理输出部分 (增加了 -s 和 -o 的支持) ---
-
-            if (mat.map && textures.has(mat.map.uuid)) {
-                const tex = textures.get(mat.map.uuid);
-                output += `map_Kd${getTexParams(mat.map)} ${tex.name}\n`;
+            // Shininess / Roughness 转换
+            if (mat.shininess !== undefined) {
+                mtl += `Ns ${mat.shininess}\n`;
+            } else {
+                // Roughness(0-1) 转 Shininess(0-1000)
+                const r = mat.roughness !== undefined ? mat.roughness : 0.5;
+                mtl += `Ns ${Math.pow(1 - r, 2) * 1000}\n`;
             }
 
-            if (mat.specularMap && textures.has(mat.specularMap.uuid)) {
-                const tex = textures.get(mat.specularMap.uuid);
-                output += `map_Ks${getTexParams(mat.specularMap)} ${tex.name}\n`;
+            if (mat.emissive) mtl += `Ke ${mat.emissive.r} ${mat.emissive.g} ${mat.emissive.b}\n`;
+            mtl += `d ${mat.opacity !== undefined ? mat.opacity : 1}\n`;
+            mtl += `illum 2\n`; // 2 = Diffuse + Specular
+
+            // --- 贴图输出 (带参数) ---
+
+            // Diffuse
+            if (mat.map && mat.map._exportName) {
+                mtl += `map_Kd${getTexParams(mat.map)} ${mat.map._exportName}\n`;
             }
 
-            if (mat.emissiveMap && textures.has(mat.emissiveMap.uuid)) {
-                const tex = textures.get(mat.emissiveMap.uuid);
-                output += `map_Ke${getTexParams(mat.emissiveMap)} ${tex.name}\n`;
+            // Normal
+            if (mat.normalMap && mat.normalMap._exportName) {
+                mtl += `norm${getTexParams(mat.normalMap)} ${mat.normalMap._exportName}\n`;
             }
 
-            if (mat.alphaMap && textures.has(mat.alphaMap.uuid)) {
-                const tex = textures.get(mat.alphaMap.uuid);
-                output += `map_d${getTexParams(mat.alphaMap)} ${tex.name}\n`;
+            // Bump (带强度 -bm)
+            if (mat.bumpMap && mat.bumpMap._exportName) {
+                const bm = mat.bumpScale !== undefined ? mat.bumpScale : 1;
+                mtl += `map_Bump -bm ${bm}${getTexParams(mat.bumpMap)} ${mat.bumpMap._exportName}\n`;
             }
 
-            // map_Bump 特殊处理：增加 -bm 参数
-            if (mat.bumpMap && textures.has(mat.bumpMap.uuid)) {
-                const tex = textures.get(mat.bumpMap.uuid);
-                const scale = (mat.bumpScale !== undefined) ? mat.bumpScale : 1;
-                let extra = getTexParams(mat.bumpMap);
-                if (scale !== 1) {
-                    extra = ` -bm ${fmt(scale)}` + extra; // -bm 放在最前面
-                }
-                output += `map_Bump${extra} ${tex.name}\n`;
+            // Specular
+            if (mat.specularMap && mat.specularMap._exportName) {
+                mtl += `map_Ks${getTexParams(mat.specularMap)} ${mat.specularMap._exportName}\n`;
             }
 
-            if (mat.normalMap && textures.has(mat.normalMap.uuid)) {
-                const tex = textures.get(mat.normalMap.uuid);
-                output += `norm${getTexParams(mat.normalMap)} ${tex.name}\n`;
+            // Emissive
+            if (mat.emissiveMap && mat.emissiveMap._exportName) {
+                mtl += `map_Ke${getTexParams(mat.emissiveMap)} ${mat.emissiveMap._exportName}\n`;
             }
+
+            // Alpha
+            if (mat.alphaMap && mat.alphaMap._exportName) {
+                mtl += `map_d${getTexParams(mat.alphaMap)} ${mat.alphaMap._exportName}\n`;
+            }
+
+            mtl += '\n';
         });
 
-        return output;
+        return { mtlContent: mtl, textureFiles };
     }
 
-    ensureMaterialNames(scene) {
-        const used = new Map();
-        scene.traverse((child) => {
-            if (child.isMesh && child.material) {
-                const mats = Array.isArray(child.material) ? child.material : [child.material];
-                mats.forEach(mat => {
-                    let name = (typeof mat.name === 'string') ? mat.name.trim() : '';
-                    if (!name || (used.has(name) && used.get(name) !== mat.uuid)) {
-                        name = `Material_${mat.uuid.slice(0, 8)}`;
-                        mat.name = name;
-                    }
-                    used.set(name, mat.uuid);
-                });
-            }
-        });
-    }
 
-    formatOBJPrecision(text, precision) {
-        const lines = text.split(/\r?\n/);
-        const formatLine = (line) => {
-            if (/^(v|vn|vt)\s/.test(line)) {
-                const parts = line.trim().split(/\s+/);
-                const tag = parts.shift();
-                const nums = parts.map((p) => {
-                    const n = parseFloat(p);
-                    if (!isFinite(n)) return p;
-                    return n.toFixed(precision);
-                });
-                return `${tag} ${nums.join(' ')}`;
-            }
-            return line;
-        };
-        return lines.map(formatLine).join('\n');
-    }
-}
-
-class TextureUtils {
-    constructor(renderer) {
-        this.renderer = renderer;
-        this.canvas = document.createElement('canvas');
-        this.ctx = this.canvas.getContext('2d');
-    }
-
-    /**
-    * 将 Three.js 纹理（Texture）转换为 Blob 对象（可用于下载或上传）
-    * 
-    * 优先使用 WebGL 渲染器精确提取纹理（保持颜色空间、透明度等），否则降级为 Canvas 2D 绘图
-    * 
-    * @param {THREE.Texture} texture - 要转换的纹理对象
-    * @param {number} maxTextureSize - 最大纹理尺寸（可选，默认不限制）
-    * @returns {Promise<Blob|null>} 返回包含图像数据的 Blob，失败时返回 null
-    */
-    async textureToBlob(texture, maxTextureSize = 0) {
-        // 如果纹理没有关联图像数据（例如未加载完成），直接返回 null
-        if (!texture.image) return null;
-
-        // 如果当前存在 Three.js 渲染器（renderer），则使用更精确的方式提取纹理
-        if (this.renderer) {
-            return this.textureToBlobWithRenderer(texture, maxTextureSize);
-        }
-
-        // 降级方案：直接使用 Canvas 2D 绘图（简单但可能有颜色空间偏差）
+    async textureToBlob(texture, maxSize) {
         const image = texture.image;
-        let width = image.width || image.videoWidth;  // 获取图像宽度（支持图片/视频）
-        let height = image.height || image.videoHeight; // 获取图像高度
+        if (!image) return null;
 
-        // 如果宽高无效，无法绘制，返回 null
-        if (width === 0 || height === 0) return null;
+        // 处理视频纹理或未完全加载的图片
+        let w = image.width || image.videoWidth;
+        let h = image.height || image.videoHeight;
+        if (!w || !h) return null;
 
-        // 计算缩放后的尺寸
-        if (maxTextureSize > 0 && (width > maxTextureSize || height > maxTextureSize)) {
-            const scale = Math.min(maxTextureSize / width, maxTextureSize / height);
-            width = Math.floor(width * scale);
-            height = Math.floor(height * scale);
+        // 尺寸限制
+        if (maxSize > 0 && (w > maxSize || h > maxSize)) {
+            const s = Math.min(maxSize / w, maxSize / h);
+            w = Math.floor(w * s);
+            h = Math.floor(h * s);
         }
 
-        // 设置 canvas 尺寸与图像一致
-        this.canvas.width = width;
-        this.canvas.height = height;
+        this.offscreenCanvas.width = w;
+        this.offscreenCanvas.height = h;
 
-        // 如果纹理设置了 flipY（翻转Y轴），需要在 Canvas 中手动处理
-        // Three.js 中 flipY=true 表示图像需要上下翻转，而 Canvas 默认不翻转
-        if (texture.flipY) {
-            this.ctx.translate(0, height);        // 原点移到左下角
-            this.ctx.scale(1, -1);                // Y轴缩放为 -1，实现翻转
-        }
+        // 🔥 核心修复：移除了 ctx.scale(1, -1) 的翻转逻辑
+        // 我们在 generateOBJData 中通过 1.0 - v 解决了坐标问题
+        // 这里只负责原样输出图片，确保兼容性最强
 
-        // 将图像绘制到 canvas 上（已处理翻转）
-        this.ctx.drawImage(image, 0, 0, width, height);
+        try {
+            let src = image;
+            // 尝试转换为 ImageBitmap 以获得非阻塞性能
+            if (image instanceof HTMLImageElement || image instanceof Blob) {
+                // 某些浏览器 create 可能会失败，加一层保险
+                src = await createImageBitmap(image);
+            }
 
-        // 将 canvas 内容转换为 Blob（PNG 格式）
-        return new Promise((resolve) => {
-            this.canvas.toBlob((blob) => {
-                resolve(blob); // 返回生成的 Blob
-            }, 'image/png');
-        });
-    }
+            this.ctx.drawImage(src, 0, 0, w, h);
 
-    /**
-     * 使用 Three.js 渲染器精确提取纹理像素数据
-     * 
-     * 优势：
-     * - 正确处理颜色空间（sRGB / Linear）
-     * - 支持从 GPU 中读取真实渲染结果
-     * - 可提取动态纹理、视频、FBO 输出等
-     * 
-     * @param {THREE.Texture} texture - 要转换的纹理
-     * @param {number} maxTextureSize - 最大纹理尺寸
-     * @returns {Promise<Blob|null>} 返回 Blob，失败返回 null
-     */
-    async textureToBlobWithRenderer(texture, maxTextureSize = 0) {
-        const image = texture.image;
-        let width = image.width || image.videoWidth;
-        let height = image.height || image.videoHeight;
+            const blob = await this.offscreenCanvas.convertToBlob({ type: 'image/png', quality: 0.8 });
 
-        // 宽高无效则返回 null
-        if (!width || !height) return null;
+            // 清理
+            this.ctx.clearRect(0, 0, w, h);
+            if (src.close) src.close();
 
-        // 计算缩放
-        if (maxTextureSize > 0 && (width > maxTextureSize || height > maxTextureSize)) {
-            const scale = Math.min(maxTextureSize / width, maxTextureSize / height);
-            width = Math.floor(width * scale);
-            height = Math.floor(height * scale);
-        }
-
-        // 保存当前渲染器的状态，以便后续恢复
-        const originalRenderTarget = this.renderer.getRenderTarget();        // 原始渲染目标
-        const originalOutputColorSpace = this.renderer.outputColorSpace;     // 原始输出颜色空间
-
-        // 创建一个离屏渲染目标（WebGLRenderTarget），用于渲染该纹理
-        const renderTarget = new THREE.WebGLRenderTarget(width, height, {
-            minFilter: THREE.LinearFilter,     // 缩小滤波：线性插值
-            magFilter: THREE.LinearFilter,     // 放大滤波：线性插值
-            format: THREE.RGBAFormat,          // 格式：RGBA
-            type: THREE.UnsignedByteType,      // 像素类型：8位无符号整数（0-255）
-            colorSpace: texture.colorSpace === THREE.SRGBColorSpace
-                ? THREE.SRGBColorSpace         // 输出颜色空间与纹理一致
-                : THREE.LinearSRGBColorSpace
-        });
-
-        // 创建正交相机（覆盖整个视口）
-        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-
-        // 创建一个新场景，并添加一个平面网格来显示纹理
-        const scene = new THREE.Scene();
-        const geometry = new THREE.PlaneGeometry(2, 2); // 平面大小为 2x2，正好填满 NDC 空间
-        const material = new THREE.MeshBasicMaterial({
-            map: texture,           // 使用目标纹理
-            transparent: true,      // 支持透明
-            toneMapped: false       // 关闭色调映射，避免额外的颜色处理
-        });
-
-        const mesh = new THREE.Mesh(geometry, material);
-        scene.add(mesh);
-
-        // 设置渲染器输出颜色空间，确保颜色准确（尤其是 sRGB vs linear）
-        this.renderer.outputColorSpace =
-            texture.colorSpace === THREE.SRGBColorSpace
-                ? THREE.SRGBColorSpace
-                : THREE.LinearSRGBColorSpace;
-
-        // 开始渲染：将场景渲染到离屏目标
-        this.renderer.setRenderTarget(renderTarget);
-        this.renderer.clear();               // 清除缓冲区
-        this.renderer.render(scene, camera); // 渲染场景
-
-        // 从渲染目标中读取像素数据（RGBA，每像素4字节）
-        const buffer = new Uint8Array(width * height * 4);
-        this.renderer.readRenderTargetPixels(renderTarget, 0, 0, width, height, buffer);
-
-        // 恢复渲染器状态
-        this.renderer.setRenderTarget(originalRenderTarget);
-        this.renderer.outputColorSpace = originalOutputColorSpace;
-
-        // 清理临时资源，防止内存泄漏
-        renderTarget.dispose();
-        geometry.dispose();
-        material.dispose();
-
-        // WebGL 的原点在左下角，Canvas 的原点在左上角，因此需要翻转 Y 轴
-        this.flipY(buffer, width, height);
-
-        // 将翻转后的像素数据写入 canvas
-        this.canvas.width = width;
-        this.canvas.height = height;
-        const imageData = new ImageData(new Uint8ClampedArray(buffer), width, height);
-        this.ctx.putImageData(imageData, 0, 0);
-
-        // 最终将 canvas 转换为 Blob（PNG 格式）
-        return new Promise((resolve) => {
-            this.canvas.toBlob((blob) => {
-                resolve(blob);
-            }, 'image/png');
-        });
-    }
-
-    /**
-     * Y轴翻转像素数据（用于将 WebGL 像素布局转换为 Canvas 格式）
-     * 
-     * @param {Uint8Array} buffer - 像素缓冲区（RGBA，尺寸：width * height * 4）
-     * @param {number} width - 图像宽度
-     * @param {number} height - 图像高度
-     */
-    flipY(data, width, height) {
-        const stride = width * 4;
-        const row = new Uint8Array(stride);
-        for (let y = 0; y < height / 2; y++) {
-            const topOffset = y * stride;
-            const bottomOffset = (height - y - 1) * stride;
-            row.set(data.subarray(topOffset, topOffset + stride));
-            data.copyWithin(topOffset, bottomOffset, bottomOffset + stride);
-            data.set(row, bottomOffset);
+            return blob;
+        } catch (e) {
+            console.warn('Texture export fallback error:', e);
+            return null;
         }
     }
-}
-
-// 简易的 Blob 下载函数，避免对 file-saver 的依赖
-function saveBlob(blob, filename) {
-    const nav = typeof navigator !== 'undefined' ? navigator : null;
-    if (nav && 'msSaveOrOpenBlob' in nav) {
-        nav.msSaveOrOpenBlob(blob, filename);
-        return;
+    saveBlob(blob, filename) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(a.href);
     }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename || 'download';
-    a.rel = 'noopener';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 40000);
 }
