@@ -477,7 +477,7 @@ export class OBJZipExporter {
 
             // 清理
             this.ctx.clearRect(0, 0, w, h);
-            if (src.close) src.close();
+            if (src !== image && src.close) src.close();
 
             return blob;
         } catch (e) {
