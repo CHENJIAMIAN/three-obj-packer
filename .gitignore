@@ -94,7 +94,7 @@ coverage/
 
 ### Misc ###
 # 锁定文件
-package-lock.json
+
 yarn.lock
 pnpm-lock.yaml
 
