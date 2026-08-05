@@ -1,3 +1,11 @@
+[English](./README.en.md)
+
+<!-- codex-github-rules:bilingual-summary -->
+> **中文简介**：基于 Three.js 的高性能 OBJ、MTL 与纹理导出工具
+>
+> **English summary**: A high-performance OBJ, MTL, and texture export tool built with Three.js
+
+---
 # Three.js OBJ/MTL Exporter (High Precision & Optimized)
 
 一个基于 Three.js 的高性能 OBJ + MTL + 纹理导出工具，支持导出精度调节、网格简化（Mesh Simplification）和纹理自动打包。
