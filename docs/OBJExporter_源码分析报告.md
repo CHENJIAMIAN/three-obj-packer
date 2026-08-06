@@ -1,5 +1,7 @@
 # Three.js r164.1 OBJExporter 源码分析报告
 
+> [English](OBJExporter_源码分析报告.en.md)
+
 ## 1. 源码 (r164.1)
 
 以下是 Three.js r164 版本中 `OBJExporter.js` 的源代码。

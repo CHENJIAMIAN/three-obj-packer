@@ -1,3 +1,5 @@
+> [English](MTLLoader_源码分析报告.en.md)
+
 基于你提供的这段 `MTLLoader.js` 代码分析，这个加载器将 OBJ 配套的 MTL 材质解析为 Three.js 的 **`MeshPhongMaterial`**。
 
 这意味着它**强制使用 Blinn-Phong 光照模型**，并且**不支持**根据 MTL 文件中的 `illum` 语句切换不同的光照模型（代码中完全忽略了 `illum` 关键字）。
